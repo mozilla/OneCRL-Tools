@@ -5,10 +5,12 @@
 package crlsetcheck
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	log "github.com/sirupsen/logrus"
@@ -26,19 +28,19 @@ type Kind string
 const (
 	// The CCADB records the certificate as revoked, but it is not in OneCRL.
 	NotInOneCRL Kind = "not-in-onecrl"
-	// The certificate is a child of an included root, but it is not in the CCADB.
-	Undisclosed Kind = "undisclosed"
+	// The certificate was issued by an included root, but it is not in the CCADB.
+	NotDisclosedToCCADB Kind = "not-disclosed-to-ccadb"
 	// The CCADB does not record the certificate as revoked.
-	CCADBNotRevoked Kind = "ccadb-not-revoked"
+	NotRevokedInCCADB Kind = "not-revoked-in-ccadb"
 )
 
 func (k Kind) Description() string {
 	switch k {
 	case NotInOneCRL:
 		return "revoked intermediate is missing from OneCRL"
-	case Undisclosed:
+	case NotDisclosedToCCADB:
 		return "revoked certificate issued by an included root is not disclosed in the CCADB"
-	case CCADBNotRevoked:
+	case NotRevokedInCCADB:
 		return "revoked intermediate is not marked as revoked in the CCADB"
 	}
 	return string(k)
@@ -61,11 +63,8 @@ type Finding struct {
 	OneCRLStatus   string
 }
 
-// Key uniquely identifies a finding across runs.
+// Key uniquely identifies a finding.
 func (f *Finding) Key() string {
-	if f.Fingerprint != "" {
-		return fmt.Sprintf("%s:%s", f.Kind, f.Fingerprint)
-	}
 	return fmt.Sprintf("%s:%s:%s", f.Kind, f.IssuerSPKIHash, f.Serial)
 }
 
@@ -80,12 +79,18 @@ type Input struct {
 	OneCRL  []*onecrl.Record
 }
 
-type issuer struct {
+// An issuingCert is a subject and public key that certificates in the CRLSet
+// may have been issued by. More than one certificate in the CCADB may have
+// the same subject and public key (e.g. a root and a cross-signed copy of it).
+type issuingCert struct {
 	subject []byte
-	isRoot  bool
+	// Whether any of the certificates is an included root.
+	isRoot bool
+	// Whether any of the certificates can issue TLS server certificates.
+	tlsCapable bool
 }
 
-type child struct {
+type issuedCert struct {
 	cert    *x509.Certificate
 	revoked *ccadb.Certificate // nil if the CCADB does not record the certificate as revoked
 }
@@ -98,41 +103,49 @@ type child struct {
 // distinguished name and its serial number (or by its subject and SPKI hash).
 // We use the certificates in the CCADB to bridge the two.
 func Check(in *Input) []*Finding {
-	issuers := make(map[[32]byte][]issuer)
-	addIssuer := func(cert *x509.Certificate, isRoot bool) {
-		hash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-		for i, existing := range issuers[hash] {
-			if string(existing.subject) == string(cert.RawSubject) {
-				issuers[hash][i].isRoot = existing.isRoot || isRoot
+	issuingCerts := make(map[crlset.SPKIHash][]issuingCert)
+	indexIssuingCert := func(cert *x509.Certificate, isRoot bool) {
+		hash := crlset.SPKIHash(sha256.Sum256(cert.RawSubjectPublicKeyInfo))
+		for i, existing := range issuingCerts[hash] {
+			if bytes.Equal(existing.subject, cert.RawSubject) {
+				issuingCerts[hash][i].isRoot = existing.isRoot || isRoot
+				issuingCerts[hash][i].tlsCapable = existing.tlsCapable || tlsCapable(cert)
 				return
 			}
 		}
-		issuers[hash] = append(issuers[hash], issuer{subject: cert.RawSubject, isRoot: isRoot})
+		issuingCerts[hash] = append(issuingCerts[hash], issuingCert{
+			subject:    cert.RawSubject,
+			isRoot:     isRoot,
+			tlsCapable: tlsCapable(cert),
+		})
 	}
-	children := make(map[set.IssuerSerial]child)
-	addChild := func(cert *x509.Certificate, revoked *ccadb.Certificate) {
+	issuedCerts := make(map[set.IssuerSerial]issuedCert)
+	indexIssuedCert := func(cert *x509.Certificate, revoked *ccadb.Certificate) {
 		serial, err := utils.RawSerialBytes(cert.RawTBSCertificate)
 		if err != nil {
 			log.WithError(err).WithField("subject", utils.NameString(cert.RawSubject)).Warn("failed to extract serial number")
 			return
 		}
-		key := set.NewIssuerSerial(cert.RawIssuer, crlset.NormalizeSerial(serial))
-		if existing, ok := children[key]; ok && existing.revoked != nil {
+		key := set.NewIssuerSerial(cert.RawIssuer, utils.NormalizeSerial(serial))
+		if existing, ok := issuedCerts[key]; ok && existing.revoked != nil {
 			return
 		}
-		children[key] = child{cert: cert, revoked: revoked}
+		issuedCerts[key] = issuedCert{cert: cert, revoked: revoked}
 	}
 	for _, root := range in.Roots {
-		addIssuer(root, true)
+		indexIssuingCert(root, true)
 	}
 	for _, cert := range in.Intermediates {
-		addIssuer(cert, false)
-		addChild(cert, nil)
+		indexIssuingCert(cert, false)
+		indexIssuedCert(cert, nil)
 	}
 	missing := 0
 	for _, record := range in.Revoked {
 		cert, err := record.ParseCertificate()
 		if errors.Is(err, ccadb.ErrNoCertificate) {
+			// We can't match a record without a certificate with the CRLSet.
+			// If the CRLSet revokes its certificate and OneCRL doesn't, it is
+			// reported as not disclosed if a root issued it, and missed otherwise.
 			missing++
 			log.WithField("fingerprint", record.Fingerprint).Debug("revoked CCADB record has no certificate")
 			continue
@@ -141,8 +154,8 @@ func Check(in *Input) []*Finding {
 			log.WithError(err).WithField("fingerprint", record.Fingerprint).Warn("failed to parse revoked CCADB certificate")
 			continue
 		}
-		addIssuer(cert, false)
-		addChild(cert, record)
+		indexIssuingCert(cert, false)
+		indexIssuedCert(cert, record)
 	}
 	if missing > 0 {
 		log.WithField("count", missing).Info("skipped revoked CCADB records that have no certificate")
@@ -162,7 +175,7 @@ func Check(in *Input) []*Finding {
 				log.WithError(err).WithField("record", record).Warn("failed to decode OneCRL serial")
 				continue
 			}
-			inOneCRL[string(set.NewIssuerSerial(issuer, crlset.NormalizeSerial(serial)))] = true
+			inOneCRL[string(set.NewIssuerSerial(issuer, utils.NormalizeSerial(serial)))] = true
 		case set.SubjectKeyHashType:
 			if subjectKeyHash := record.SubjectKeyHash(); subjectKeyHash != nil {
 				inOneCRL[string(*subjectKeyHash)] = true
@@ -171,10 +184,15 @@ func Check(in *Input) []*Finding {
 	}
 
 	findings := make([]*Finding, 0)
-	for parentHash, serials := range in.CRLSet.Entries {
-		for _, issuer := range issuers[parentHash] {
+	for issuerSPKIHash, serials := range in.CRLSet.Entries {
+		for _, issuer := range issuingCerts[issuerSPKIHash] {
+			// An issuer that can't issue TLS server certificates can't issue
+			// a CA certificate that can either.
+			if !issuer.tlsCapable {
+				continue
+			}
 			for _, serial := range serials {
-				if f := classify(issuer, parentHash, serial, children, inOneCRL); f != nil {
+				if f := classify(issuer, issuerSPKIHash, serial, issuedCerts, inOneCRL); f != nil {
 					findings = append(findings, f)
 				}
 			}
@@ -184,24 +202,24 @@ func Check(in *Input) []*Finding {
 	return findings
 }
 
-func classify(issuer issuer, parentHash [32]byte, serial []byte, children map[set.IssuerSerial]child, inOneCRL map[string]bool) *Finding {
+func classify(issuer issuingCert, issuerSPKIHash crlset.SPKIHash, serial []byte, issuedCerts map[set.IssuerSerial]issuedCert, inOneCRL map[string]bool) *Finding {
 	key := set.NewIssuerSerial(issuer.subject, serial)
 	if inOneCRL[string(key)] {
 		return nil
 	}
 	finding := &Finding{
-		IssuerSPKIHash: hex.EncodeToString(parentHash[:]),
+		IssuerSPKIHash: hex.EncodeToString(issuerSPKIHash[:]),
 		Serial:         hex.EncodeToString(serial),
 		Issuer:         utils.NameString(issuer.subject),
 	}
-	c, ok := children[key]
+	c, ok := issuedCerts[key]
 	if !ok {
 		// Revocations of certificates issued by intermediates are almost all
 		// end-entity certificates, which are out of scope for OneCRL.
 		if !issuer.isRoot {
 			return nil
 		}
-		finding.Kind = Undisclosed
+		finding.Kind = NotDisclosedToCCADB
 		return finding
 	}
 	spkiHash := sha256.Sum256(c.cert.RawSubjectPublicKeyInfo)
@@ -215,7 +233,7 @@ func classify(issuer issuer, parentHash [32]byte, serial []byte, children map[se
 	finding.Subject = utils.NameString(c.cert.RawSubject)
 	finding.Fingerprint = hex.EncodeToString(fingerprint[:])
 	if c.revoked == nil {
-		finding.Kind = CCADBNotRevoked
+		finding.Kind = NotRevokedInCCADB
 		return finding
 	}
 	finding.Kind = NotInOneCRL
@@ -230,16 +248,12 @@ func classify(issuer issuer, parentHash [32]byte, serial []byte, children map[se
 	return finding
 }
 
-// A certificate can issue TLS server certificates unless it has an EKU
-// extension that excludes both serverAuth and anyExtendedKeyUsage.
+// A CA certificate can issue TLS server certificates if it has no EKU
+// extension, or if its EKU extension includes serverAuth. Like Firefox
+// (mozilla::pkix), we don't treat anyExtendedKeyUsage as a wildcard.
 func tlsCapable(cert *x509.Certificate) bool {
 	if len(cert.ExtKeyUsage) == 0 && len(cert.UnknownExtKeyUsage) == 0 {
 		return true
 	}
-	for _, eku := range cert.ExtKeyUsage {
-		if eku == x509.ExtKeyUsageServerAuth || eku == x509.ExtKeyUsageAny {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
 }

@@ -6,7 +6,9 @@ package crlsetcheck
 
 import (
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/mozilla/OneCRL-Tools/ccadb2OneCRL/crlset"
 )
@@ -28,9 +30,10 @@ var reports = []report{
 	{
 		// ccadb2OneCRL starts from the CCADB, so it won't pick these up.
 		File:  "revoked-only-in-crlset.txt",
-		Kinds: []Kind{CCADBNotRevoked, Undisclosed},
+		Kinds: []Kind{NotRevokedInCCADB, NotDisclosedToCCADB},
 		Headline: func(n int) string {
-			return fmt.Sprintf("Chrome's CRLSet revokes %s that the CCADB does not record as revoked", certificates(n))
+			return fmt.Sprintf("Chrome's CRLSet revokes %s that the CCADB does not record as revoked",
+				plural(n, "intermediate certificate"))
 		},
 	},
 	{
@@ -44,7 +47,7 @@ var reports = []report{
 				verb = "is"
 			}
 			return fmt.Sprintf("Chrome's CRLSet revokes %s that the CCADB records as revoked but that %s neither in OneCRL nor staged for it",
-				certificates(n), verb)
+				plural(n, "intermediate certificate"), verb)
 		},
 	},
 }
@@ -57,11 +60,12 @@ func reportFiles() []string {
 	return files
 }
 
-func certificates(n int) string {
+// plural returns e.g. "1 certificate" or "2 certificates".
+func plural(n int, noun string) string {
 	if n == 1 {
-		return "1 intermediate certificate"
+		return fmt.Sprintf("%d %s", n, noun)
 	}
-	return fmt.Sprintf("%d intermediate certificates", n)
+	return fmt.Sprintf("%d %ss", n, noun)
 }
 
 // Message formats the findings that belong in the report as a Slack message
@@ -69,15 +73,14 @@ func certificates(n int) string {
 func (r *report) Message(set *crlset.CRLSet, findings []*Finding) string {
 	selected := make([]*Finding, 0)
 	for _, f := range findings {
-		for _, kind := range r.Kinds {
-			if f.Kind == kind {
-				selected = append(selected, f)
-			}
+		if slices.Contains(r.Kinds, f.Kind) {
+			selected = append(selected, f)
 		}
 	}
 	if len(selected) == 0 {
 		return ""
 	}
+	sortNewestFirst(selected)
 	b := &strings.Builder{}
 	fmt.Fprintf(b, "*%s*\n", r.Headline(len(selected)))
 	fmt.Fprintf(b, "In CRLSet %d.\n", set.Header.Sequence)
@@ -94,9 +97,9 @@ func (r *report) Message(set *crlset.CRLSet, findings []*Finding) string {
 func line(f *Finding) string {
 	var link string
 	if f.Fingerprint != "" {
-		link = fmt.Sprintf("<https://crt.sh/?sha256=%s|%s>", f.Fingerprint, escape(f.Subject))
+		link = slackLink("https://crt.sh/?sha256="+f.Fingerprint, f.Subject)
 	} else {
-		link = fmt.Sprintf("serial <https://crt.sh/?serial=%s|%s>", f.Serial, f.Serial)
+		link = "serial " + slackLink("https://crt.sh/?serial="+f.Serial, f.Serial)
 	}
 	s := fmt.Sprintf("%s issued by %s", link, escape(f.Issuer))
 	if f.CAOwner != "" {
@@ -115,9 +118,9 @@ func line(f *Finding) string {
 			details = append(details, "no OneCRL status")
 		}
 		s += ". CCADB: " + strings.Join(details, ", ") + "."
-	case CCADBNotRevoked:
+	case NotRevokedInCCADB:
 		s += ". It is in the CCADB, but not as revoked."
-	case Undisclosed:
+	case NotDisclosedToCCADB:
 		s += ". It is not disclosed in the CCADB."
 	}
 	return s
@@ -125,6 +128,38 @@ func line(f *Finding) string {
 
 // Slack requires these characters to be escaped in message text.
 var escaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+// The CCADB reports revocation dates as e.g. "2026 Sep 29".
+const ccadbDateLayout = "2006 Jan 02"
+
+// sortNewestFirst sorts findings by their CCADB revocation date, newest first,
+// so that a message that lists only some of them lists the most recent. It
+// keeps the order of findings without a revocation date, and puts them last.
+func sortNewestFirst(findings []*Finding) {
+	revoked := func(f *Finding) (time.Time, bool) {
+		t, err := time.Parse(ccadbDateLayout, f.RevocationDate)
+		return t, err == nil
+	}
+	slices.SortStableFunc(findings, func(a, b *Finding) int {
+		ta, okA := revoked(a)
+		tb, okB := revoked(b)
+		switch {
+		case okA && okB:
+			return tb.Compare(ta)
+		case okA:
+			return -1
+		case okB:
+			return 1
+		}
+		return 0
+	})
+}
+
+// slackLink formats a link in Slack's mrkdwn. The URL must not contain "|"
+// or ">"; text can contain anything.
+func slackLink(url, text string) string {
+	return "<" + url + "|" + escape(text) + ">"
+}
 
 func escape(s string) string {
 	return escaper.Replace(s)

@@ -67,12 +67,12 @@ func newCA(t *testing.T, name string, serial int64, parent *ca, eku []stdx509.Ex
 	return &ca{cert: cert, zcert: zcert, key: key}
 }
 
-func (c *ca) spkiHash() [32]byte {
+func (c *ca) spkiHash() crlset.SPKIHash {
 	return sha256.Sum256(c.cert.RawSubjectPublicKeyInfo)
 }
 
 func (c *ca) serial() []byte {
-	return crlset.NormalizeSerial(c.cert.SerialNumber.Bytes())
+	return utils.NormalizeSerial(c.cert.SerialNumber.Bytes())
 }
 
 func (c *ca) revoked(date, status string) *ccadb.Certificate {
@@ -105,19 +105,29 @@ func TestCheck(t *testing.T) {
 	notApplicable := newCA(t, "Not Applicable", 7, root, tls)
 	notRevoked := newCA(t, "Not Revoked In CCADB", 8, root, tls)
 	unknownRoot := newCA(t, "Unknown Root", 9, nil, nil)
+	// Firefox does not treat anyExtendedKeyUsage as a wildcard.
+	anyEKU := newCA(t, "Any EKU", 10, root, []stdx509.ExtKeyUsage{stdx509.ExtKeyUsageAny})
+	// A CA certificate issued by an intermediate rather than by a root.
+	subCA := newCA(t, "Sub-CA Missing From OneCRL", 11, notRevoked, nil)
+	// An issuer that can't issue TLS server certificates can't issue a CA
+	// certificate that can, even if the CA certificate has no EKU extension.
+	smimeIssuer := newCA(t, "S/MIME Issuer", 12, root, []stdx509.ExtKeyUsage{stdx509.ExtKeyUsageEmailProtection})
+	underSMIME := newCA(t, "Under S/MIME Issuer", 13, smimeIssuer, nil)
 
 	in := &Input{
-		CRLSet: &crlset.CRLSet{Entries: map[[32]byte][][]byte{
+		CRLSet: &crlset.CRLSet{Entries: map[crlset.SPKIHash][][]byte{
 			root.spkiHash(): {
 				missing.serial(), inOneCRL.serial(), inOneCRLBySubject.serial(), smime.serial(),
-				recent.serial(), notApplicable.serial(), notRevoked.serial(), {0x99},
+				recent.serial(), notApplicable.serial(), notRevoked.serial(), anyEKU.serial(), {0x99},
 			},
-			// Revocations of certificates issued by intermediates are presumed to be end-entity certificates.
-			notRevoked.spkiHash():  {{0x98}},
+			// Revocations of certificates issued by intermediates that the
+			// CCADB doesn't have are presumed to be end-entity certificates.
+			notRevoked.spkiHash():  {subCA.serial(), {0x98}},
+			smimeIssuer.spkiHash(): {underSMIME.serial()},
 			unknownRoot.spkiHash(): {{0x97}},
 		}},
 		Roots:         []*x509.Certificate{root.zcert},
-		Intermediates: []*x509.Certificate{notRevoked.zcert},
+		Intermediates: []*x509.Certificate{notRevoked.zcert, smimeIssuer.zcert},
 		Revoked: []*ccadb.Certificate{
 			missing.revoked("2026 Sep 29", ""),
 			inOneCRL.revoked("2026 Sep 29", "Added to OneCRL"),
@@ -125,6 +135,9 @@ func TestCheck(t *testing.T) {
 			smime.revoked("2026 Sep 29", ""),
 			recent.revoked("2026 Oct 20", "Ready to Add"),
 			notApplicable.revoked("2026 Sep 29", "Not Applicable"),
+			anyEKU.revoked("2026 Sep 29", ""),
+			subCA.revoked("2026 Sep 29", ""),
+			underSMIME.revoked("2026 Sep 29", ""),
 		},
 		OneCRL: []*onecrl.Record{inOneCRL.issuerSerialRecord(), inOneCRLBySubject.subjectKeyHashRecord()},
 	}
@@ -132,10 +145,11 @@ func TestCheck(t *testing.T) {
 
 	rootHash := root.spkiHash()
 	expected := map[string]Kind{
-		NotInOneCRL.key(missing):        NotInOneCRL,
-		NotInOneCRL.key(recent):         NotInOneCRL,
-		CCADBNotRevoked.key(notRevoked): CCADBNotRevoked,
-		string(Undisclosed) + ":" + hex.EncodeToString(rootHash[:]) + ":" + "99": Undisclosed,
+		NotInOneCRL.key(root, missing):                                              NotInOneCRL,
+		NotInOneCRL.key(root, recent):                                               NotInOneCRL,
+		NotRevokedInCCADB.key(root, notRevoked):                                     NotRevokedInCCADB,
+		NotInOneCRL.key(notRevoked, subCA):                                          NotInOneCRL,
+		string(NotDisclosedToCCADB) + ":" + hex.EncodeToString(rootHash[:]) + ":99": NotDisclosedToCCADB,
 	}
 	if len(findings) != len(expected) {
 		for _, f := range findings {
@@ -148,15 +162,15 @@ func TestCheck(t *testing.T) {
 		if !ok || kind != f.Kind {
 			t.Errorf("unexpected finding %s", f.Key())
 		}
-		if f.Key() == NotInOneCRL.key(missing) && (f.Subject != "CN=Missing From OneCRL" || f.Serial != "80aa" || f.RevocationDate != "2026 Sep 29") {
+		if f.Key() == NotInOneCRL.key(root, missing) && (f.Subject != "CN=Missing From OneCRL" || f.Serial != "80aa" || f.RevocationDate != "2026 Sep 29") {
 			t.Errorf("unexpected details %+v", f)
 		}
 	}
 }
 
-func (k Kind) key(c *ca) string {
-	fingerprint := sha256.Sum256(c.cert.Raw)
-	return string(k) + ":" + hex.EncodeToString(fingerprint[:])
+func (k Kind) key(issuer, c *ca) string {
+	hash := issuer.spkiHash()
+	return string(k) + ":" + hex.EncodeToString(hash[:]) + ":" + hex.EncodeToString(c.serial())
 }
 
 // The CCADB has certificates that Go's crypto/x509 rejects.

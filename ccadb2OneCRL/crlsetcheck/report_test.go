@@ -6,6 +6,7 @@ package crlsetcheck
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,14 +27,14 @@ func messages(findings []*Finding) map[string]string {
 
 func TestReports(t *testing.T) {
 	findings := []*Finding{
-		{Kind: CCADBNotRevoked, Subject: "CN=B", Issuer: "CN=Root", Serial: "02", Fingerprint: "bb"},
+		{Kind: NotRevokedInCCADB, Subject: "CN=B", Issuer: "CN=Root", Serial: "02", Fingerprint: "bb"},
 		{Kind: NotInOneCRL, Subject: "CN=C", Issuer: "CN=Root", Serial: "03", Fingerprint: "cc", RevocationDate: "2026 Oct 22"},
 		{
 			Kind: NotInOneCRL, Subject: "CN=A & B <Intermediate>", Issuer: "CN=Root", Serial: "01",
 			Fingerprint: "aa", CAOwner: "Example CA", RevocationDate: "2026 Nov 10",
 			ReasonCode: "(1) keyCompromise", OneCRLStatus: "Ready to Add",
 		},
-		{Kind: Undisclosed, Issuer: "CN=Root", Serial: "99"},
+		{Kind: NotDisclosedToCCADB, Issuer: "CN=Root", Serial: "99"},
 	}
 	expected := map[string]string{
 		"revoked-only-in-crlset.txt": `*Chrome's CRLSet revokes 2 intermediate certificates that the CCADB does not record as revoked*
@@ -43,8 +44,8 @@ In CRLSet 10900.
 `,
 		"revoked-in-ccadb.txt": `*Chrome's CRLSet revokes 2 intermediate certificates that the CCADB records as revoked but that are neither in OneCRL nor staged for it*
 In CRLSet 10900.
-• <https://crt.sh/?sha256=cc|CN=C> issued by CN=Root. CCADB: revoked 2026 Oct 22, no OneCRL status.
 • <https://crt.sh/?sha256=aa|CN=A &amp; B &lt;Intermediate&gt;> issued by CN=Root (Example CA). CCADB: revoked 2026 Nov 10, (1) keyCompromise, OneCRL status "Ready to Add".
+• <https://crt.sh/?sha256=cc|CN=C> issued by CN=Root. CCADB: revoked 2026 Oct 22, no OneCRL status.
 `,
 	}
 	got := messages(findings)
@@ -58,7 +59,7 @@ In CRLSet 10900.
 	}
 
 	// Each kind of finding is in exactly one message.
-	for _, kind := range []Kind{NotInOneCRL, CCADBNotRevoked, Undisclosed} {
+	for _, kind := range []Kind{NotInOneCRL, NotRevokedInCCADB, NotDisclosedToCCADB} {
 		if got := messages([]*Finding{{Kind: kind}}); len(got) != 1 {
 			t.Errorf("%s is in %d messages", kind, len(got))
 		}
@@ -71,7 +72,7 @@ In CRLSet 10900.
 func TestReportTruncated(t *testing.T) {
 	many := make([]*Finding, maxListed+5)
 	for i := range many {
-		many[i] = &Finding{Kind: Undisclosed, Issuer: "CN=Root", Serial: fmt.Sprintf("%02x", i)}
+		many[i] = &Finding{Kind: NotDisclosedToCCADB, Issuer: "CN=Root", Serial: fmt.Sprintf("%02x", i)}
 	}
 	got := messages(many)["revoked-only-in-crlset.txt"]
 	if n := strings.Count(got, "\n• "); n != maxListed {
@@ -79,5 +80,37 @@ func TestReportTruncated(t *testing.T) {
 	}
 	if !strings.Contains(got, "…and 5 more.") {
 		t.Errorf("expected a count of the unlisted findings:\n%s", got)
+	}
+}
+
+func TestPlural(t *testing.T) {
+	for n, want := range map[int]string{0: "0 certificates", 1: "1 certificate", 2: "2 certificates"} {
+		if got := plural(n, "certificate"); got != want {
+			t.Errorf("plural(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
+func TestSlackLink(t *testing.T) {
+	if got, want := slackLink("https://crt.sh/?sha256=aa", "CN=A & B <C>"), "<https://crt.sh/?sha256=aa|CN=A &amp; B &lt;C&gt;>"; got != want {
+		t.Errorf("slackLink = %q, want %q", got, want)
+	}
+}
+
+func TestSortNewestFirst(t *testing.T) {
+	findings := []*Finding{
+		{Serial: "01", RevocationDate: "2026 Sep 29"},
+		{Serial: "02"},
+		{Serial: "03", RevocationDate: "2026 Nov 10"},
+		{Serial: "04", RevocationDate: "not a date"},
+		{Serial: "05", RevocationDate: "2018 Aug 21"},
+	}
+	sortNewestFirst(findings)
+	var got []string
+	for _, f := range findings {
+		got = append(got, f.Serial)
+	}
+	if want := []string{"03", "01", "05", "02", "04"}; !slices.Equal(got, want) {
+		t.Errorf("got order %v, want %v", got, want)
 	}
 }

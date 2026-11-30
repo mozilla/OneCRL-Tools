@@ -45,7 +45,24 @@ const (
 	revokedURL       = "https://ccadb.my.salesforce-sites.com/mozilla/PublicIntermediateCertsRevokedWithPEMCSV"
 )
 
-var client = &http.Client{Timeout: 5 * time.Minute}
+// UserAgent identifies the check's requests to Google and the CCADB.
+const UserAgent = "ccadb2OneCRL (https://github.com/mozilla/OneCRL-Tools)"
+
+var client = &http.Client{
+	Timeout:   5 * time.Minute,
+	Transport: userAgentTransport{http.DefaultTransport},
+}
+
+type userAgentTransport struct {
+	http.RoundTripper
+}
+
+func (t userAgentTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// A RoundTripper must not modify the request it is given.
+	req = req.Clone(req.Context())
+	req.Header.Set("User-Agent", UserAgent)
+	return t.RoundTripper.RoundTrip(req)
+}
 
 // Run checks the entries in the CRLSet against the OneCRL records that oneCRL
 // returns, which should include any records that are staged but not yet
@@ -87,7 +104,7 @@ func run(cfg Config, oneCRL func() ([]*onecrl.Record, error)) error {
 		return err
 	}
 	log.WithField("sequence", set.Header.Sequence).
-		WithField("parents", len(set.Entries)).
+		WithField("issuers", len(set.Entries)).
 		WithField("serials", set.Count()).
 		Info("loaded CRLSet")
 	in, err := loadCCADB()

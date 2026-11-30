@@ -5,6 +5,8 @@
 package crlsetcheck
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,5 +43,21 @@ func TestRunFailure(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(b), "*ccadb2OneCRL's CRLSet check failed:* ") || !strings.Contains(string(b), "missing-crl-set") {
 		t.Errorf("unexpected failure report %q", b)
+	}
+}
+
+func TestUserAgent(t *testing.T) {
+	var got string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("User-Agent")
+	}))
+	defer server.Close()
+	resp, err := client.Get(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got != UserAgent {
+		t.Errorf("expected User-Agent %q, got %q", UserAgent, got)
 	}
 }

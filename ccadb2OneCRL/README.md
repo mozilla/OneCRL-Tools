@@ -63,14 +63,14 @@ After each update, the tool checks whether Chrome's [CRLSet](https://www.chromiu
 
 The check compares the current CRLSet with the records in the production collection that changes are staged in (`ONECRL_PRODUCTION_BUCKET`). Records that are awaiting review, including any that this run just staged, therefore count as being in OneCRL. In a dry run, so do the records that a real run would have added. Every run reports every certificate that it finds, so a certificate is reported until it is added to OneCRL or, if it does not belong in OneCRL, its CCADB OneCRL status is set to "Not Applicable".
 
-An entry in the CRLSet is reported if it is neither in OneCRL nor staged for it, and it is one of the following. Each group has its own Slack message, written to a file in `CRLSET_REPORT_DIR`:
+An entry in the CRLSet is reported if it is neither in OneCRL nor staged for it, and it is one of the following. Each group has its own Slack message, written to a file in `CRLSET_REPORT_DIR`. A message lists at most 20 certificates, most recently revoked (according to the CCADB) first, and the log lists them all:
 
-* `revoked-only-in-crlset.txt`: The CCADB does not record the certificate as revoked (`ccadb-not-revoked`), or does not have it at all, although it was issued by an included root (`undisclosed`). This tool starts from the CCADB, so it won't add these to OneCRL.
+* `revoked-only-in-crlset.txt`: The CCADB does not record the certificate as revoked (`not-revoked-in-ccadb`), or does not have it at all, although it was issued by an included root (`not-disclosed-to-ccadb`). This tool starts from the CCADB, so it won't add these to OneCRL.
 * `revoked-in-ccadb.txt`: The CCADB records the certificate as revoked (`not-in-onecrl`), but this tool has not staged it. This tool only stages certificates whose CCADB OneCRL status is "Ready to Add", and it stages nothing while a previous change is in review. Certificates whose CCADB OneCRL status is "Not Applicable" are not reported.
 
-Certificates whose extended key usage extension excludes TLS server authentication are ignored, and so are revocations of certificates issued by intermediates, as these are almost all end-entity certificates. OneCRL entries that are not in the CRLSet are not reported.
+Certificates that can't issue TLS server certificates are ignored: those with an extended key usage extension that doesn't include serverAuth (like Firefox, the check doesn't treat anyExtendedKeyUsage as a wildcard), and those issued by such a certificate. Revocations of certificates that were issued by an intermediate and that the CCADB doesn't have are ignored too, as these are almost all end-entity certificates. OneCRL entries that are not in the CRLSet are not reported.
 
-If the check fails, it writes a message about the failure to `crlset-check-failed.txt` instead. A failure of the check does not change the tool's exit status. Each run removes the messages left by the previous one. If `CRLSET_REPORT_DIR` is not set, the messages are logged instead.
+If the check fails, it writes a message about the failure to `crlset-check-failed.txt` instead. A failure of the check does not change the tool's exit status. Each run removes the messages left by the previous one. If `CRLSET_REPORT_DIR` is not set, the messages are logged instead. This tool does not post to Slack itself: the [ccadb2onecrl job](https://github.com/mozilla-services/cloudops-infra/tree/master/projects/ccadb2onecrl) in cloudops-infra posts the messages after each run.
 
 ### Sample Output
 

@@ -14,7 +14,7 @@
 //	uint16 header_length (little endian)
 //	byte   header[header_length] (JSON)
 //	repeated {
-//	    byte   parent_spki_sha256[32]
+//	    byte   issuer_spki_sha256[32]
 //	    uint32 num_serials (little endian)
 //	    repeated num_serials times {
 //	        uint8 serial_length
@@ -33,26 +33,38 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/pkg/errors"
+
+	"github.com/mozilla/OneCRL-Tools/ccadb2OneCRL/utils"
 )
 
 // AppID is the Omaha application ID of the CRLSet component.
 const AppID = "hfnkpimlhhgieaddgfemjhofmfblmnib"
 
-const omahaURL = "https://update.googleapis.com/service/update2/json"
+// Omaha assigns clients to cohorts, and some cohorts (e.g. "Auto androidlowmem",
+// which is the default for a request like this one) receive a heavily
+// truncated CRLSet. The "force_full" tag puts us in the "Auto full" cohort,
+// which is what desktop Chrome installations receive. This is the request
+// that github.com/agl/crlset-tools makes.
+var updateURL = (&url.URL{
+	Scheme: "https",
+	Host:   "clients2.google.com",
+	Path:   "/service/update2/crx",
+	RawQuery: url.Values{
+		"x":   {"id=" + AppID + "&v=&uc&acceptformat=crx3"},
+		"tag": {"force_full"},
+	}.Encode(),
+}).String()
 
-// Omaha assigns clients to cohorts, and some cohorts (e.g. "Auto androidlowmem")
-// receive a heavily truncated CRLSet. Claiming to be a desktop Chrome gets us
-// the "Auto full" cohort, which is what desktop Chrome installations receive.
-const omahaRequest = `{"request":{"protocol":"3.1","acceptformat":"crx3","dedup":"cr","ismachine":false,
-"os":{"platform":"Linux","arch":"x86_64","version":"6.12"},"arch":"x64","nacl_arch":"x86-64",
-"prodversion":"142.0.7444.0","updaterversion":"142.0.7444.0","prodchannel":"stable","lang":"en-US",
-"app":[{"appid":"` + AppID + `","version":"0.0.0.0","enabled":true,"updatecheck":{},"ping":{"r":-2}}]}}`
+// SPKIHash is the SHA-256 hash of a SubjectPublicKeyInfo.
+type SPKIHash [sha256.Size]byte
 
 type Header struct {
 	Version     int
@@ -65,7 +77,7 @@ type CRLSet struct {
 	Header Header
 	// Revoked serial numbers (without leading zero bytes) keyed by the
 	// SHA-256 hash of the issuer's SubjectPublicKeyInfo.
-	Entries map[[32]byte][][]byte
+	Entries map[SPKIHash][][]byte
 }
 
 // Parse parses the contents of a "crl-set" file.
@@ -78,42 +90,65 @@ func Parse(b []byte) (*CRLSet, error) {
 	if len(b) < headerLen {
 		return nil, errors.New("crlset: truncated header")
 	}
-	set := &CRLSet{Entries: make(map[[32]byte][][]byte)}
-	if err := json.Unmarshal(b[:headerLen], &set.Header); err != nil {
-		return nil, errors.Wrap(err, "crlset: malformed header")
-	}
-	if set.Header.ContentType != "CRLSet" {
-		return nil, fmt.Errorf("crlset: unexpected content type %q", set.Header.ContentType)
+	set := &CRLSet{Entries: make(map[SPKIHash][][]byte)}
+	if err := parseHeader(b[:headerLen], &set.Header); err != nil {
+		return nil, err
 	}
 	b = b[headerLen:]
+	const entryHeaderLen = sha256.Size + 4
 	for len(b) > 0 {
-		if len(b) < 36 {
+		if len(b) < entryHeaderLen {
 			return nil, errors.New("crlset: truncated entry")
 		}
-		var parent [32]byte
-		copy(parent[:], b[:32])
-		numSerials := binary.LittleEndian.Uint32(b[32:36])
-		b = b[36:]
+		issuerSPKIHash := SPKIHash(b[:sha256.Size])
+		numSerials := binary.LittleEndian.Uint32(b[sha256.Size:entryHeaderLen])
+		b = b[entryHeaderLen:]
 		serials := make([][]byte, 0, numSerials)
 		for i := uint32(0); i < numSerials; i++ {
-			if len(b) < 1 || len(b) < 1+int(b[0]) {
+			if len(b) < 1 {
 				return nil, errors.New("crlset: truncated serial")
 			}
-			serials = append(serials, NormalizeSerial(b[1:1+int(b[0])]))
-			b = b[1+int(b[0]):]
+			length := int(b[0])
+			b = b[1:]
+			if len(b) < length {
+				return nil, errors.New("crlset: truncated serial")
+			}
+			serials = append(serials, utils.NormalizeSerial(b[:length]))
+			b = b[length:]
 		}
-		set.Entries[parent] = append(set.Entries[parent], serials...)
+		set.Entries[issuerSPKIHash] = append(set.Entries[issuerSPKIHash], serials...)
 	}
 	return set, nil
 }
 
-// NormalizeSerial strips leading zero bytes so that serial numbers from
-// the CRLSet can be compared with DER encoded serial numbers.
-func NormalizeSerial(serial []byte) []byte {
-	for len(serial) > 1 && serial[0] == 0 {
-		serial = serial[1:]
+// parseHeader parses and validates the header in the same way that Chromium
+// does (see CRLSet::Parse in net/cert/crl_set.cc).
+func parseHeader(b []byte, header *Header) error {
+	if err := json.Unmarshal(b, header); err != nil {
+		return errors.Wrap(err, "crlset: malformed header")
 	}
-	return serial
+	// Distinguish missing fields from zero values.
+	var present struct {
+		Version  *int
+		Sequence *int
+		NotAfter *float64
+	}
+	if err := json.Unmarshal(b, &present); err != nil {
+		return errors.Wrap(err, "crlset: malformed header")
+	}
+	if header.ContentType != "CRLSet" {
+		return fmt.Errorf("crlset: unexpected content type %q", header.ContentType)
+	}
+	if present.Version == nil || *present.Version != 0 {
+		return errors.New("crlset: unsupported version")
+	}
+	if present.Sequence == nil {
+		return errors.New("crlset: missing sequence number")
+	}
+	if present.NotAfter != nil && *present.NotAfter < 0 {
+		return errors.New("crlset: negative NotAfter")
+	}
+	return nil
 }
 
 // Count returns the number of revoked serial numbers in the CRLSet.
@@ -125,31 +160,18 @@ func (s *CRLSet) Count() int {
 	return n
 }
 
-type omahaResponse struct {
-	Response struct {
-		App []struct {
-			AppID       string `json:"appid"`
-			Status      string `json:"status"`
-			CohortName  string `json:"cohortname"`
-			UpdateCheck struct {
-				Status string `json:"status"`
-				URLs   struct {
-					URL []struct {
-						Codebase string `json:"codebase"`
-					} `json:"url"`
-				} `json:"urls"`
-				Manifest struct {
-					Version  string `json:"version"`
-					Packages struct {
-						Package []struct {
-							Name       string `json:"name"`
-							HashSHA256 string `json:"hash_sha256"`
-						} `json:"package"`
-					} `json:"packages"`
-				} `json:"manifest"`
-			} `json:"updatecheck"`
-		} `json:"app"`
-	} `json:"response"`
+type updateResponse struct {
+	XMLName xml.Name `xml:"gupdate"`
+	Apps    []struct {
+		AppID       string `xml:"appid,attr"`
+		Status      string `xml:"status,attr"`
+		CohortName  string `xml:"cohortname,attr"`
+		UpdateCheck struct {
+			Status     string `xml:"status,attr"`
+			Codebase   string `xml:"codebase,attr"`
+			HashSHA256 string `xml:"hash_sha256,attr"`
+		} `xml:"updatecheck"`
+	} `xml:"app"`
 }
 
 // Fetch downloads the current CRLSet from Google's update servers.
@@ -157,60 +179,40 @@ type omahaResponse struct {
 // The integrity of the download is checked against the SHA-256 hash in the
 // (HTTPS) Omaha response. The CRX3 signature is not verified.
 func Fetch(client *http.Client) (*CRLSet, error) {
-	req, err := http.NewRequest(http.MethodPost, omahaURL, strings.NewReader(omahaRequest))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Goog-Update-AppId", AppID)
-	req.Header.Set("X-Goog-Update-Interactivity", "bg")
-	resp, err := client.Do(req)
+	resp, err := client.Get(updateURL)
 	if err != nil {
 		return nil, errors.Wrap(err, "crlset: omaha request failed")
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("crlset: omaha returned status %d", resp.StatusCode)
 	}
-	// The response is prefixed with ")]}'" to prevent JSON hijacking.
-	body = bytes.TrimPrefix(body, []byte(")]}'"))
-	var omaha omahaResponse
-	if err := json.Unmarshal(body, &omaha); err != nil {
+	var update updateResponse
+	if err := xml.NewDecoder(resp.Body).Decode(&update); err != nil {
 		return nil, errors.Wrap(err, "crlset: malformed omaha response")
 	}
-	if len(omaha.Response.App) != 1 || omaha.Response.App[0].AppID != AppID {
+	if len(update.Apps) != 1 || update.Apps[0].AppID != AppID {
 		return nil, errors.New("crlset: omaha response does not describe the CRLSet component")
 	}
-	app := omaha.Response.App[0]
+	app := update.Apps[0]
 	if app.Status != "ok" || app.UpdateCheck.Status != "ok" {
 		return nil, fmt.Errorf("crlset: omaha update check failed: %s/%s", app.Status, app.UpdateCheck.Status)
 	}
 	if strings.Contains(strings.ToLower(app.CohortName), "lowmem") {
 		return nil, fmt.Errorf("crlset: omaha assigned us to the truncated %q cohort", app.CohortName)
 	}
-	packages := app.UpdateCheck.Manifest.Packages.Package
-	if len(packages) != 1 {
-		return nil, fmt.Errorf("crlset: expected one package, got %d", len(packages))
-	}
-	expectedHash, err := hex.DecodeString(packages[0].HashSHA256)
+	expectedHash, err := hex.DecodeString(app.UpdateCheck.HashSHA256)
 	if err != nil || len(expectedHash) != sha256.Size {
 		return nil, errors.New("crlset: malformed package hash")
 	}
-	var codebase string
-	for _, url := range app.UpdateCheck.URLs.URL {
-		if strings.HasPrefix(url.Codebase, "https://") {
-			codebase = url.Codebase
-			break
-		}
+	// Omaha gives an http:// download URL. The hash check makes https://
+	// unnecessary for integrity, but there is no reason not to use it.
+	download, err := url.Parse(app.UpdateCheck.Codebase)
+	if err != nil || (download.Scheme != "http" && download.Scheme != "https") {
+		return nil, fmt.Errorf("crlset: malformed download URL %q", app.UpdateCheck.Codebase)
 	}
-	if codebase == "" {
-		return nil, errors.New("crlset: no https download URL in omaha response")
-	}
-	crxResp, err := client.Get(codebase + packages[0].Name)
+	download.Scheme = "https"
+	crxResp, err := client.Get(download.String())
 	if err != nil {
 		return nil, errors.Wrap(err, "crlset: download failed")
 	}

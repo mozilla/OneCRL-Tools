@@ -93,12 +93,7 @@ func Key(record *onecrl.Record) (string, bool) {
 }
 
 func key(issuer, serial []byte) string {
-	// DER requires a leading zero byte when the high bit of the first byte is
-	// set, but not every OneCRL entry has one.
-	for len(serial) > 1 && serial[0] == 0 {
-		serial = serial[1:]
-	}
-	return string(issuer) + "|" + string(serial)
+	return string(issuer) + "|" + string(utils.NormalizeSerial(serial))
 }
 
 // Key identifies the issuer:serial entry that would revoke this certificate.
