@@ -119,7 +119,7 @@ func update(existing []prune.SupplementalEntry, records []*onecrl.Record, revoke
 			continue
 		}
 		serial, _ := utils.B64Decode(record.SerialNumber)
-		serials = append(serials, normalizeSerial(serial))
+		serials = append(serials, utils.NormalizeSerial(serial))
 	}
 	if len(serials) > 0 && crtsh != nil {
 		certs, err := crtsh(serials)
@@ -145,7 +145,7 @@ func update(existing []prune.SupplementalEntry, records []*onecrl.Record, revoke
 			IssuerName:   record.IssuerName,
 			SerialNumber: record.SerialNumber,
 			Issuer:       utils.NameString(cert.Issuer),
-			Serial:       fmt.Sprintf("%X", normalizeSerial(cert.Serial)),
+			Serial:       fmt.Sprintf("%X", utils.NormalizeSerial(cert.Serial)),
 			Bug:          record.Details.Bug,
 			Certificate: &prune.SupplementalCertificate{
 				Subject:  cert.Subject,
@@ -182,12 +182,4 @@ func sortEntries(entries []prune.SupplementalEntry) {
 		}
 		return entries[i].Serial < entries[j].Serial
 	})
-}
-
-// normalizeSerial strips leading zero bytes from a serial number.
-func normalizeSerial(serial []byte) []byte {
-	for len(serial) > 1 && serial[0] == 0 {
-		serial = serial[1:]
-	}
-	return serial
 }

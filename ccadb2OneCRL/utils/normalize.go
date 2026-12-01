@@ -71,3 +71,14 @@ func NameString(raw []byte) string {
 	name.FillFromRDNSequence(&rdns)
 	return name.String()
 }
+
+// NormalizeSerial strips leading zero bytes from a serial number. DER requires
+// a leading zero byte when the high bit of the first byte is set, but CRLSets
+// and some OneCRL entries omit it, so serial numbers must be normalized before
+// they are compared.
+func NormalizeSerial(serial []byte) []byte {
+	for len(serial) > 1 && serial[0] == 0 {
+		serial = serial[1:]
+	}
+	return serial
+}

@@ -197,3 +197,18 @@ func TestBase64Decoder(t *testing.T) {
 	// Handle having no padding
 	assertBytes(t, "/+7dzLuqmYg", []byte{0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, 0x88})
 }
+
+func TestNormalizeSerial(t *testing.T) {
+	for _, tc := range []struct{ in, want []byte }{
+		{[]byte{0x00, 0x80, 0x01}, []byte{0x80, 0x01}},
+		{[]byte{0x00, 0x00, 0x01}, []byte{0x01}},
+		{[]byte{0x01, 0x00}, []byte{0x01, 0x00}},
+		// A serial number of zero keeps its one byte.
+		{[]byte{0x00}, []byte{0x00}},
+		{[]byte{0x00, 0x00}, []byte{0x00}},
+	} {
+		if got := NormalizeSerial(tc.in); !bytes.Equal(got, tc.want) {
+			t.Errorf("NormalizeSerial(%x) = %x, want %x", tc.in, got, tc.want)
+		}
+	}
+}

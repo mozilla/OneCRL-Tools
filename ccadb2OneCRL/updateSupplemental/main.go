@@ -96,7 +96,7 @@ func run(file, oneCRLURL, crtshDSN string, dryRun bool) error {
 	for _, record := range res.unknown {
 		issuer, _ := utils.B64Decode(record.IssuerName)
 		serial, _ := utils.B64Decode(record.SerialNumber)
-		fmt.Fprintf(os.Stderr, "  %s serial %X (%s)\n", utils.NameString(issuer), normalizeSerial(serial), record.Details.Bug)
+		fmt.Fprintf(os.Stderr, "  %s serial %X (%s)\n", utils.NameString(issuer), utils.NormalizeSerial(serial), record.Details.Bug)
 	}
 	if dryRun {
 		return nil
