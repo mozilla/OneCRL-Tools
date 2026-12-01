@@ -123,6 +123,9 @@ func line(f *Finding) string {
 	case NotDisclosedToCCADB:
 		s += ". It is not disclosed in the CCADB."
 	}
+	if f.BlockedSPKIHash != "" {
+		s += " The CRLSet blocks its public key."
+	}
 	return s
 }
 

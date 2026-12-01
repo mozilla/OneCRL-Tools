@@ -34,6 +34,10 @@ type ca struct {
 }
 
 func newCA(t *testing.T, name string, serial int64, parent *ca, eku []stdx509.ExtKeyUsage) *ca {
+	return newCAExpiring(t, name, serial, parent, eku, now.Add(time.Hour))
+}
+
+func newCAExpiring(t *testing.T, name string, serial int64, parent *ca, eku []stdx509.ExtKeyUsage, notAfter time.Time) *ca {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -41,8 +45,8 @@ func newCA(t *testing.T, name string, serial int64, parent *ca, eku []stdx509.Ex
 	template := &stdx509.Certificate{
 		SerialNumber:          big.NewInt(serial),
 		Subject:               pkix.Name{CommonName: name},
-		NotBefore:             now.Add(-time.Hour),
-		NotAfter:              now.Add(time.Hour),
+		NotBefore:             now.Add(-48 * time.Hour),
+		NotAfter:              notAfter,
 		IsCA:                  true,
 		BasicConstraintsValid: true,
 		KeyUsage:              stdx509.KeyUsageCertSign,
@@ -113,12 +117,14 @@ func TestCheck(t *testing.T) {
 	// certificate that can, even if the CA certificate has no EKU extension.
 	smimeIssuer := newCA(t, "S/MIME Issuer", 12, root, []stdx509.ExtKeyUsage{stdx509.ExtKeyUsageEmailProtection})
 	underSMIME := newCA(t, "Under S/MIME Issuer", 13, smimeIssuer, nil)
+	// Expired certificates can't be used.
+	expired := newCAExpiring(t, "Expired", 14, root, tls, now.Add(-time.Hour))
 
 	in := &Input{
 		CRLSet: &crlset.CRLSet{Entries: map[crlset.SPKIHash][][]byte{
 			root.spkiHash(): {
 				missing.serial(), inOneCRL.serial(), inOneCRLBySubject.serial(), smime.serial(),
-				recent.serial(), notApplicable.serial(), notRevoked.serial(), anyEKU.serial(), {0x99},
+				recent.serial(), notApplicable.serial(), notRevoked.serial(), anyEKU.serial(), expired.serial(), {0x99},
 			},
 			// Revocations of certificates issued by intermediates that the
 			// CCADB doesn't have are presumed to be end-entity certificates.
@@ -138,8 +144,10 @@ func TestCheck(t *testing.T) {
 			anyEKU.revoked("2026 Sep 29", ""),
 			subCA.revoked("2026 Sep 29", ""),
 			underSMIME.revoked("2026 Sep 29", ""),
+			expired.revoked("2026 Sep 29", ""),
 		},
 		OneCRL: []*onecrl.Record{inOneCRL.issuerSerialRecord(), inOneCRLBySubject.subjectKeyHashRecord()},
+		Now:    now,
 	}
 	findings := Check(in)
 
@@ -205,5 +213,69 @@ func TestParseCertificateLenient(t *testing.T) {
 	}
 	if _, err := (&ccadb.Certificate{PemInfo: "''"}).ParseCertificate(); err != ccadb.ErrNoCertificate {
 		t.Errorf("expected ErrNoCertificate, got %v", err)
+	}
+}
+
+// Chrome revokes some intermediates by blocking their public key.
+func TestCheckBlockedSPKIs(t *testing.T) {
+	tls := []stdx509.ExtKeyUsage{stdx509.ExtKeyUsageServerAuth}
+	root := newCA(t, "Included Root", 1, nil, nil)
+	revoked := newCA(t, "Blocked And Revoked", 2, root, tls)
+	notRevoked := newCA(t, "Blocked But Not Revoked In CCADB", 3, root, tls)
+	inOneCRLByKey := newCA(t, "Blocked And In OneCRL By Key", 4, root, tls)
+	inOneCRLBySerial := newCA(t, "Blocked And In OneCRL By Serial", 5, root, tls)
+	expired := newCAExpiring(t, "Blocked But Expired", 6, root, tls, now.Add(-time.Hour))
+	notApplicable := newCA(t, "Blocked But Not Applicable", 7, root, tls)
+	// Listed by serial number as well as blocked: reported once.
+	listed := newCA(t, "Blocked And Listed", 8, root, tls)
+	smimeIssuer := newCA(t, "S/MIME Issuer", 9, root, []stdx509.ExtKeyUsage{stdx509.ExtKeyUsageEmailProtection})
+	underSMIME := newCA(t, "Blocked Under S/MIME Issuer", 10, smimeIssuer, nil)
+
+	blocked := []crlset.SPKIHash{{0x42}} // no certificate in the CCADB has this key
+	for _, c := range []*ca{revoked, notRevoked, inOneCRLByKey, inOneCRLBySerial, expired, notApplicable, listed, underSMIME} {
+		blocked = append(blocked, c.spkiHash())
+	}
+	in := &Input{
+		CRLSet: &crlset.CRLSet{
+			Entries:      map[crlset.SPKIHash][][]byte{root.spkiHash(): {listed.serial()}},
+			BlockedSPKIs: blocked,
+		},
+		Roots:         []*x509.Certificate{root.zcert},
+		Intermediates: []*x509.Certificate{notRevoked.zcert, smimeIssuer.zcert},
+		Revoked: []*ccadb.Certificate{
+			revoked.revoked("2026 Sep 29", ""),
+			inOneCRLByKey.revoked("2026 Sep 29", "Added to OneCRL"),
+			inOneCRLBySerial.revoked("2026 Sep 29", "Added to OneCRL"),
+			expired.revoked("2026 Sep 29", ""),
+			notApplicable.revoked("2026 Sep 29", "Not Applicable"),
+			listed.revoked("2026 Sep 29", ""),
+			underSMIME.revoked("2026 Sep 29", ""),
+		},
+		OneCRL: []*onecrl.Record{inOneCRLByKey.subjectKeyHashRecord(), inOneCRLBySerial.issuerSerialRecord()},
+		Now:    now,
+	}
+	blockedKey := func(k Kind, c *ca) string {
+		hash := c.spkiHash()
+		return string(k) + ":blocked:" + hex.EncodeToString(hash[:]) + ":" + hex.EncodeToString(c.serial())
+	}
+	expected := map[string]Kind{
+		blockedKey(NotInOneCRL, revoked):          NotInOneCRL,
+		blockedKey(NotRevokedInCCADB, notRevoked): NotRevokedInCCADB,
+		NotInOneCRL.key(root, listed):             NotInOneCRL,
+	}
+	findings := Check(in)
+	if len(findings) != len(expected) {
+		for _, f := range findings {
+			t.Logf("finding: %s (%s)", f.Key(), f.Subject)
+		}
+		t.Fatalf("expected %d findings, got %d", len(expected), len(findings))
+	}
+	for _, f := range findings {
+		if kind, ok := expected[f.Key()]; !ok || kind != f.Kind {
+			t.Errorf("unexpected finding %s", f.Key())
+		}
+		if f.Key() == blockedKey(NotInOneCRL, revoked) && (f.Subject != "CN=Blocked And Revoked" || f.Issuer != "CN=Included Root" || f.Fingerprint == "") {
+			t.Errorf("unexpected details %+v", f)
+		}
 	}
 }

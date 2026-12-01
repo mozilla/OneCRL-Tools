@@ -114,3 +114,12 @@ func TestSortNewestFirst(t *testing.T) {
 		t.Errorf("got order %v, want %v", got, want)
 	}
 }
+
+func TestLineBlockedSPKI(t *testing.T) {
+	f := &Finding{Kind: NotInOneCRL, Subject: "CN=A", Issuer: "CN=Root", Serial: "01", Fingerprint: "aa",
+		BlockedSPKIHash: "bb", RevocationDate: "2026 Nov 10"}
+	want := "<https://crt.sh/?sha256=aa|CN=A> issued by CN=Root. CCADB: revoked 2026 Nov 10, no OneCRL status. The CRLSet blocks its public key."
+	if got := line(f); got != want {
+		t.Errorf("line = %q, want %q", got, want)
+	}
+}

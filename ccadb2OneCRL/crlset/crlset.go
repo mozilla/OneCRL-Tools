@@ -30,6 +30,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -78,6 +79,9 @@ type CRLSet struct {
 	// Revoked serial numbers (without leading zero bytes) keyed by the
 	// SHA-256 hash of the issuer's SubjectPublicKeyInfo.
 	Entries map[SPKIHash][][]byte
+	// Hashes of public keys that Chrome rejects in any certificate. Chrome
+	// revokes some intermediates this way rather than by serial number.
+	BlockedSPKIs []SPKIHash
 }
 
 // Parse parses the contents of a "crl-set" file.
@@ -91,7 +95,7 @@ func Parse(b []byte) (*CRLSet, error) {
 		return nil, errors.New("crlset: truncated header")
 	}
 	set := &CRLSet{Entries: make(map[SPKIHash][][]byte)}
-	if err := parseHeader(b[:headerLen], &set.Header); err != nil {
+	if err := parseHeader(b[:headerLen], set); err != nil {
 		return nil, err
 	}
 	b = b[headerLen:]
@@ -123,15 +127,17 @@ func Parse(b []byte) (*CRLSet, error) {
 
 // parseHeader parses and validates the header in the same way that Chromium
 // does (see CRLSet::Parse in net/cert/crl_set.cc).
-func parseHeader(b []byte, header *Header) error {
+func parseHeader(b []byte, set *CRLSet) error {
+	header := &set.Header
 	if err := json.Unmarshal(b, header); err != nil {
 		return errors.Wrap(err, "crlset: malformed header")
 	}
 	// Distinguish missing fields from zero values.
 	var present struct {
-		Version  *int
-		Sequence *int
-		NotAfter *float64
+		Version      *int
+		Sequence     *int
+		NotAfter     *float64
+		BlockedSPKIs []string
 	}
 	if err := json.Unmarshal(b, &present); err != nil {
 		return errors.Wrap(err, "crlset: malformed header")
@@ -147,6 +153,13 @@ func parseHeader(b []byte, header *Header) error {
 	}
 	if present.NotAfter != nil && *present.NotAfter < 0 {
 		return errors.New("crlset: negative NotAfter")
+	}
+	for _, encoded := range present.BlockedSPKIs {
+		hash, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil || len(hash) != sha256.Size {
+			return fmt.Errorf("crlset: malformed blocked SPKI hash %q", encoded)
+		}
+		set.BlockedSPKIs = append(set.BlockedSPKIs, SPKIHash(hash))
 	}
 	return nil
 }

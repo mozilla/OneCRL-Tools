@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/zmap/zcrypto/x509"
@@ -54,6 +55,10 @@ type Finding struct {
 	Serial string
 	// Distinguished name of the issuer.
 	Issuer string
+	// If the CRLSet blocks the certificate's public key rather than listing its
+	// serial number, the hex encoded SHA-256 hash of that key. IssuerSPKIHash
+	// is then empty.
+	BlockedSPKIHash string
 	// The remaining fields are only available when the CCADB has a copy of the certificate.
 	Subject        string
 	Fingerprint    string
@@ -65,6 +70,9 @@ type Finding struct {
 
 // Key uniquely identifies a finding.
 func (f *Finding) Key() string {
+	if f.BlockedSPKIHash != "" {
+		return fmt.Sprintf("%s:blocked:%s:%s", f.Kind, f.BlockedSPKIHash, f.Serial)
+	}
 	return fmt.Sprintf("%s:%s:%s", f.Kind, f.IssuerSPKIHash, f.Serial)
 }
 
@@ -77,6 +85,8 @@ type Input struct {
 	// Intermediate certificates in the CCADB that are revoked.
 	Revoked []*ccadb.Certificate
 	OneCRL  []*onecrl.Record
+	// Certificates that have expired by this time are not reported [default: now].
+	Now time.Time
 }
 
 // An issuingCert is a subject and public key that certificates in the CRLSet
@@ -99,12 +109,21 @@ type issuedCert struct {
 // from OneCRL, and uses the CCADB to explain why.
 //
 // The CRLSet identifies a revoked certificate by its issuer's SPKI hash and
-// its serial number. OneCRL identifies a revoked certificate by its issuer's
-// distinguished name and its serial number (or by its subject and SPKI hash).
-// We use the certificates in the CCADB to bridge the two.
+// its serial number, or blocks every certificate with a given SPKI hash.
+// OneCRL identifies a revoked certificate by its issuer's distinguished name
+// and its serial number (or by its subject and SPKI hash). We use the
+// certificates in the CCADB to bridge the two.
 func Check(in *Input) []*Finding {
+	now := in.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
 	issuingCerts := make(map[crlset.SPKIHash][]issuingCert)
+	// Whether any issuing certificate with a given subject can issue TLS
+	// server certificates.
+	tlsCapableIssuer := make(map[string]bool)
 	indexIssuingCert := func(cert *x509.Certificate, isRoot bool) {
+		tlsCapableIssuer[string(cert.RawSubject)] = tlsCapableIssuer[string(cert.RawSubject)] || tlsCapable(cert)
 		hash := crlset.SPKIHash(sha256.Sum256(cert.RawSubjectPublicKeyInfo))
 		for i, existing := range issuingCerts[hash] {
 			if bytes.Equal(existing.subject, cert.RawSubject) {
@@ -184,6 +203,7 @@ func Check(in *Input) []*Finding {
 	}
 
 	findings := make([]*Finding, 0)
+	reported := make(map[string]bool) // by fingerprint
 	for issuerSPKIHash, serials := range in.CRLSet.Entries {
 		for _, issuer := range issuingCerts[issuerSPKIHash] {
 			// An issuer that can't issue TLS server certificates can't issue
@@ -192,9 +212,43 @@ func Check(in *Input) []*Finding {
 				continue
 			}
 			for _, serial := range serials {
-				if f := classify(issuer, issuerSPKIHash, serial, issuedCerts, inOneCRL); f != nil {
+				if f := classify(issuer, issuerSPKIHash, serial, issuedCerts, inOneCRL, now); f != nil {
 					findings = append(findings, f)
+					reported[f.Fingerprint] = true
 				}
+			}
+		}
+	}
+
+	// Chrome revokes some intermediates by blocking their public key rather
+	// than by listing their serial numbers, so check every certificate in the
+	// CCADB that has a blocked key. Keys that the CCADB has no certificate
+	// for can't be checked against OneCRL, which needs a subject.
+	byKey := make(map[crlset.SPKIHash][]issuedCert)
+	for _, c := range issuedCerts {
+		hash := crlset.SPKIHash(sha256.Sum256(c.cert.RawSubjectPublicKeyInfo))
+		byKey[hash] = append(byKey[hash], c)
+	}
+	for _, blocked := range in.CRLSet.BlockedSPKIs {
+		for _, c := range byKey[blocked] {
+			if capable, known := tlsCapableIssuer[string(c.cert.RawIssuer)]; known && !capable {
+				continue
+			}
+			serial, err := utils.RawSerialBytes(c.cert.RawTBSCertificate)
+			if err != nil {
+				continue
+			}
+			if inOneCRL[string(set.NewIssuerSerial(c.cert.RawIssuer, utils.NormalizeSerial(serial)))] {
+				continue
+			}
+			finding := &Finding{
+				BlockedSPKIHash: hex.EncodeToString(blocked[:]),
+				Serial:          hex.EncodeToString(utils.NormalizeSerial(serial)),
+				Issuer:          utils.NameString(c.cert.RawIssuer),
+			}
+			if f := classifyCert(finding, c, inOneCRL, now); f != nil && !reported[f.Fingerprint] {
+				findings = append(findings, f)
+				reported[f.Fingerprint] = true
 			}
 		}
 	}
@@ -202,7 +256,7 @@ func Check(in *Input) []*Finding {
 	return findings
 }
 
-func classify(issuer issuingCert, issuerSPKIHash crlset.SPKIHash, serial []byte, issuedCerts map[set.IssuerSerial]issuedCert, inOneCRL map[string]bool) *Finding {
+func classify(issuer issuingCert, issuerSPKIHash crlset.SPKIHash, serial []byte, issuedCerts map[set.IssuerSerial]issuedCert, inOneCRL map[string]bool, now time.Time) *Finding {
 	key := set.NewIssuerSerial(issuer.subject, serial)
 	if inOneCRL[string(key)] {
 		return nil
@@ -222,11 +276,23 @@ func classify(issuer issuingCert, issuerSPKIHash crlset.SPKIHash, serial []byte,
 		finding.Kind = NotDisclosedToCCADB
 		return finding
 	}
+	return classifyCert(finding, c, inOneCRL, now)
+}
+
+// classifyCert fills in finding for a revoked certificate that the CCADB has,
+// and that OneCRL does not revoke by issuer and serial number. It returns nil
+// if the certificate should not be reported.
+func classifyCert(finding *Finding, c issuedCert, inOneCRL map[string]bool, now time.Time) *Finding {
 	spkiHash := sha256.Sum256(c.cert.RawSubjectPublicKeyInfo)
 	if inOneCRL[string(set.NewSubjectKeyHash(c.cert.RawSubject, spkiHash[:]))] {
 		return nil
 	}
 	if !tlsCapable(c.cert) {
+		return nil
+	}
+	// Expired certificates can't be used, and ccadb2OneCRL removes their
+	// entries from OneCRL.
+	if c.cert.NotAfter.Before(now) {
 		return nil
 	}
 	fingerprint := sha256.Sum256(c.cert.Raw)

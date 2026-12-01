@@ -106,6 +106,7 @@ func run(cfg Config, oneCRL func() ([]*onecrl.Record, error)) error {
 	log.WithField("sequence", set.Header.Sequence).
 		WithField("issuers", len(set.Entries)).
 		WithField("serials", set.Count()).
+		WithField("blockedSPKIs", len(set.BlockedSPKIs)).
 		Info("loaded CRLSet")
 	in, err := loadCCADB()
 	if err != nil {

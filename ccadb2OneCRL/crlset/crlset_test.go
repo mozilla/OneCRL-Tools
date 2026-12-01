@@ -105,6 +105,9 @@ func TestParseHeader(t *testing.T) {
 		{`{"ContentType":"CRLSet","Sequence":1}`, false},
 		{`{"Version":0,"ContentType":"CRLSet"}`, false},
 		{`{"Version":0,"ContentType":"Other","Sequence":1}`, false},
+		{`{"Version":0,"ContentType":"CRLSet","Sequence":1,"BlockedSPKIs":["JdoaFYu/z7InwnI7GFfUwY57qnQXtPnv+TZrXoafizk="]}`, true},
+		{`{"Version":0,"ContentType":"CRLSet","Sequence":1,"BlockedSPKIs":["not base64"]}`, false},
+		{`{"Version":0,"ContentType":"CRLSet","Sequence":1,"BlockedSPKIs":["AAEC"]}`, false},
 		{`not json`, false},
 	} {
 		_, err := Parse(encode(tc.header, nil))
@@ -141,5 +144,8 @@ func TestRealCRLSet(t *testing.T) {
 	serials := set.Entries[issuerSPKIHash]
 	if len(serials) != 55 || hex.EncodeToString(serials[0]) != "22b9b107e40eae9dcf" {
 		t.Errorf("unexpected serials for %x: %d, first %x", issuerSPKIHash, len(serials), serials[0])
+	}
+	if len(set.BlockedSPKIs) != 177 || hex.EncodeToString(set.BlockedSPKIs[0][:]) != "25da1ad58bbfcfb227d8723b1857d4c18e7baa7417b4f9eff9366b5e869f8b39" {
+		t.Errorf("unexpected blocked SPKIs: %d", len(set.BlockedSPKIs))
 	}
 }
